@@ -94,6 +94,8 @@ class AgentMessageRequest(BaseModel):
     batch_id: str
     text: str = Field(min_length=1, max_length=2000)
     language: Language = "en"
+    invoice_id: str | None = None  # the bill open on screen, for "deduct 500 from this"
+    speak: bool = False  # also return the reply as speech (the question was spoken)
 
 
 class VendorCallResult(BaseModel):

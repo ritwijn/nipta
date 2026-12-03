@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import agent, db, explain, pipeline, runtime_lock, vendors, verification
+from . import agent, db, deductions as ded, explain, pipeline, runtime_lock, vendors, verification
 from .config import capability_report, get_settings
 from .errors import NiptaError
 from .integrations import relay, sarvam
@@ -24,6 +24,7 @@ from .payments import approval, execution, status
 from .rules import beneficiaries, priority
 from .rules import normalize as N
 from .rules.normalize import format_inr, mask_account, to_ascii_digits
+from pydantic import BaseModel, Field
 from .schemas import (AgentMessageRequest, ApproveRequest, BankChangeRequest, BulkApproveRequest, BulkExecuteRequest, BulkProposalRequest, ProviderEventRequest,
                       RejectBankChangeRequest, ResolveFindingRequest, SessionRequest, StructuredInvoiceRequest,
                       TTSRequest, VendorCallResult)
@@ -236,6 +237,9 @@ def _proposal_view(conn, proposal_id: str, lang: str = "en") -> dict:
         "vendor": inv["display_name"] or inv["vendor_name_raw"],
         "invoice_number": inv["invoice_number_raw"],
         "amount_display": format_inr(snap["amount_paise"]),
+        "invoice_total_display": format_inr(snap.get("invoice_total_paise", snap["amount_paise"])),
+        "deductions": [{**d, "label": ded.LABELS[d["kind"]][explain._lang(lang)],
+                        "amount_display": format_inr(d["amount_paise"])} for d in snap.get("deductions", [])],
         "beneficiary_display": f"••{snap['beneficiary_account_last4']}",
         "verification_label": ("Live Secure ID result" if ver and ver["source"] == "LIVE_SECURE_ID_BAV"
                                else "Seeded mock, not a Secure ID result"),
@@ -674,10 +678,15 @@ def payment_plan(batch_id: str, cash_budget_paise: int | None = Query(default=No
     return priority.payment_plan(conn, batch_id, budget)
 
 
+class ProposalRequest(BaseModel):
+    deductions: list[ded.Deduction] | None = Field(default=None, max_length=10)  # None keeps the bill's last ones
+
+
 @app.post("/api/invoices/{invoice_id}/proposal")
-def create_proposal(invoice_id: str, lang: str = "en", operator: str = Depends(require_session),
+def create_proposal(invoice_id: str, body: ProposalRequest | None = None, lang: str = "en", operator: str = Depends(require_session),
                     conn: sqlite3.Connection = Depends(get_conn)):
-    p = approval.create_proposal(conn, invoice_id, operator)
+    items = None if body is None or body.deductions is None else [d.model_dump() for d in body.deductions]
+    p = approval.create_proposal(conn, invoice_id, operator, items)
     return _proposal_view(conn, p["proposal_id"], lang)
 
 
@@ -737,6 +746,7 @@ def approval_queue(batch_id: str, lang: str = "en", operator: str = Depends(requ
         "proposal_id": v["proposal_id"], "invoice_id": v["invoice_id"], "state": v["state"],
         "vendor": v["vendor"], "invoice_number": v["invoice_number"],
         "amount_paise": v["snapshot"]["amount_paise"], "amount_display": v["amount_display"],
+        "invoice_total_display": v["invoice_total_display"], "deductions": v["deductions"],
         "beneficiary_display": v["beneficiary_display"], "verification_label": v["verification_label"],
         "dispatch_mode": v["dispatch_mode"], "snapshot_hash": v["snapshot_hash"],
         "expires_at": v["expires_at"], "expired": now > v["expires_at"],
@@ -840,32 +850,15 @@ async def cashfree_webhook(request: Request, conn: sqlite3.Connection = Depends(
     return JSONResponse(status_code=code, content=body)
 
 
-@app.post("/api/agent/message")
-def agent_message(body: AgentMessageRequest, operator: str = Depends(require_session),
-                  conn: sqlite3.Connection = Depends(get_conn)):
-    return agent.handle_message(conn, operator, body.batch_id, body.text, body.language)
-
-
 MAX_VOICE_BYTES = 10 * 1024 * 1024
 NOT_HEARD = {"en": "I didn't catch that. Please try again or type your question.",
              "kn": "ಸರಿಯಾಗಿ ಕೇಳಿಸಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಮತ್ತೆ ಹೇಳಿ ಅಥವಾ ಟೈಪ್ ಮಾಡಿ.",
              "hi": "मैं समझ नहीं पाया। कृपया दोबारा बोलें या टाइप करें।"}
 
 
-@app.post("/api/agent/voice")
-def agent_voice(
-    audio: UploadFile = File(...),
-    batch_id: str = Form(...),
-    language: str = Form(default="auto"),
-    operator: str = Depends(require_session),
-    conn: sqlite3.Connection = Depends(get_conn),
-):
-    """Spoken question -> Sarvam speech-to-text -> the same constrained agent as typed questions.
-
-    Voice can only ask questions or prepare proposals; approval stays an authenticated click on the card.
-    """
-    s = get_settings()
-    if not s.stt_live:
+def _hear(audio: UploadFile, language: str) -> dict:
+    """Audio -> Sarvam transcript. Silence comes back as a stray word in a low-confidence language; drop that."""
+    if not get_settings().stt_live:
         raise NiptaError("STT_UNAVAILABLE", "Sarvam speech-to-text is not enabled; type the question instead", 409)
     content = audio.file.read()
     if not content or len(content) > MAX_VOICE_BYTES:
@@ -875,25 +868,82 @@ def agent_voice(
                                 None if language == "auto" else language)
     except sarvam.SarvamError as exc:
         raise NiptaError("STT_ERROR", f"Speech-to-text failed: {exc}", 502)
-    detected = sarvam.CODE_TO_LANG.get(stt["language_code"] or "")
-    reply_lang = detected or (language if language in ("en", "kn", "hi") else "en")
+    lang = sarvam.CODE_TO_LANG.get(stt["language_code"] or "")
+    prob = stt.get("language_probability")
+    if lang is None and isinstance(prob, (int, float)) and prob < 0.5:
+        stt["transcript"] = ""
+    stt["reply_language"] = lang or (language if language in ("en", "kn", "hi") else "en")
+    return stt
+
+
+def _audit_heard(conn, operator: str, batch_id: str, stt: dict) -> None:
     db.audit(conn, operator, "VOICE_TRANSCRIBED", None,
              {"language_code": stt["language_code"], "chars": len(stt["transcript"]),
               "transcript": stt["transcript"][:300], "request_id": stt["request_id"]}, batch_id=batch_id)
-    if not stt["transcript"].strip():
-        result = {"router": None, "router_note": None, "reply": NOT_HEARD[reply_lang], "tool_calls": [],
-                  "stopped_early": False, "proposals": []}
-    else:
-        result = agent.handle_message(conn, operator, batch_id, stt["transcript"], reply_lang)
-    out = {"transcript": stt["transcript"], "language_code": stt["language_code"], "reply_language": reply_lang,
-           **result, "reply_audio_b64": None}
-    if s.tts_live:
+
+
+def _with_speech(result: dict, lang: str) -> dict:
+    out = {**result, "reply_audio_b64": None}
+    if get_settings().tts_live:
         try:  # the spoken reply is the server's own template text, never client-supplied text
-            wav = sarvam.text_to_speech(result["reply"].replace("•", ""), reply_lang)
-            out["reply_audio_b64"] = base64.b64encode(wav).decode()
+            out["reply_audio_b64"] = base64.b64encode(
+                sarvam.text_to_speech(result["reply"].replace("•", ""), lang)).decode()
         except Exception as exc:  # speech is optional; the text reply stands
             out["router_note"] = (out.get("router_note") or "") + f" (spoken reply unavailable: {type(exc).__name__})"
     return out
+
+
+@app.post("/api/agent/message")
+def agent_message(body: AgentMessageRequest, operator: str = Depends(require_session),
+                  conn: sqlite3.Connection = Depends(get_conn)):
+    out = agent.handle_message(conn, operator, body.batch_id, body.text, body.language,
+                               context_invoice_id=body.invoice_id)
+    return _with_speech(out, body.language) if body.speak else out
+
+
+@app.post("/api/speech/transcribe")
+def speech_transcribe(
+    audio: UploadFile = File(...),
+    batch_id: str = Form(...),
+    language: str = Form(default="auto"),
+    final: bool = Form(default=True),
+    operator: str = Depends(require_session),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Words only, nothing is asked or prepared. final=false is the live text shown while still talking."""
+    stt = _hear(audio, language)
+    if final:
+        _audit_heard(conn, operator, batch_id, stt)
+    return {"transcript": stt["transcript"], "language_code": stt["language_code"],
+            "reply_language": stt["reply_language"],
+            "not_heard": NOT_HEARD[stt["reply_language"]] if not stt["transcript"].strip() else None}
+
+
+@app.post("/api/agent/voice")
+def agent_voice(
+    audio: UploadFile = File(...),
+    batch_id: str = Form(...),
+    language: str = Form(default="auto"),
+    invoice_id: str | None = Form(default=None),
+    operator: str = Depends(require_session),
+    conn: sqlite3.Connection = Depends(get_conn),
+):
+    """Spoken question or instruction -> Sarvam speech-to-text -> the same constrained agent as typed questions.
+
+    Voice can only ask questions or prepare proposals (with deductions); approval stays an authenticated click
+    on the card.
+    """
+    stt = _hear(audio, language)
+    _audit_heard(conn, operator, batch_id, stt)
+    lang = stt["reply_language"]
+    if not stt["transcript"].strip():
+        result = {"router": None, "router_note": None, "reply": NOT_HEARD[lang], "tool_calls": [],
+                  "stopped_early": False, "proposals": []}
+    else:
+        result = agent.handle_message(conn, operator, batch_id, stt["transcript"], lang,
+                                      context_invoice_id=invoice_id)
+    return {"transcript": stt["transcript"], "language_code": stt["language_code"], "reply_language": lang,
+            **_with_speech(result, lang)}
 
 
 @app.post("/api/speech/tts")
@@ -979,5 +1029,14 @@ def inject_provider_event(body: ProviderEventRequest, operator: str = Depends(re
     return {"outcome": outcome, "proposal": _proposal_view(conn, a["proposal_id"])}
 
 
+class FreshStaticFiles(StaticFiles):
+    """Revalidate on every load, so a browser never pairs an old index.html with a new app.js."""
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
 if STATIC_DIR.exists():
-    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
+    app.mount("/", FreshStaticFiles(directory=STATIC_DIR, html=True), name="static")

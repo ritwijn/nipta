@@ -5,7 +5,7 @@ import hashlib
 import json
 import sqlite3
 
-from .. import db
+from .. import db, deductions as ded
 from ..config import get_settings
 from ..errors import NiptaError
 from ..rules.beneficiaries import active_beneficiary, latest_verification
@@ -37,14 +37,15 @@ def open_findings_digest(conn: sqlite3.Connection, invoice_id: str) -> str:
     return hashlib.sha256("\n".join(items).encode()).hexdigest()
 
 
-def build_snapshot(conn: sqlite3.Connection, invoice_id: str, proposal_id: str, expires_at: int) -> dict:
+def build_snapshot(conn: sqlite3.Connection, invoice_id: str, proposal_id: str, expires_at: int,
+                   deductions: list[dict] | None = None) -> dict:
     inv = db.row(conn, "SELECT * FROM invoices WHERE invoice_id=?", (invoice_id,))
     if inv is None:
         raise NiptaError("NOT_FOUND", f"Invoice {invoice_id} not found", 404)
     doc = db.row(conn, "SELECT sha256 FROM documents WHERE document_id=?", (inv["document_id"],))
     ben = active_beneficiary(conn, inv["vendor_id"]) if inv["vendor_id"] else None
     ver = latest_verification(conn, ben) if ben else None
-    return {
+    snap = {
         "proposal_id": proposal_id,
         "buyer_id": get_settings().buyer_id,
         "invoice_id": invoice_id,
@@ -64,9 +65,26 @@ def build_snapshot(conn: sqlite3.Connection, invoice_id: str, proposal_id: str, 
         "dispatch_mode": dispatch_mode_for(ver["source"] if ver else None),
         "expires_at": expires_at,
     }
+    if deductions:  # keys absent otherwise, so full-amount snapshots keep their hash
+        snap["deductions"] = deductions
+        snap["invoice_total_paise"] = inv["stated_total_paise"]
+        if inv["stated_total_paise"] is not None:
+            snap["amount_paise"] = inv["stated_total_paise"] - ded.total(deductions)
+    return snap
 
 
-def create_proposal(conn: sqlite3.Connection, invoice_id: str, actor: str) -> dict:
+def _last_deductions(conn: sqlite3.Connection, invoice_id: str) -> list[dict]:
+    p = db.row(conn, "SELECT snapshot_json FROM payment_proposals WHERE invoice_id=?"
+                     " ORDER BY created_at DESC, rowid DESC LIMIT 1", (invoice_id,))
+    return json.loads(p["snapshot_json"]).get("deductions", []) if p else []
+
+
+def create_proposal(conn: sqlite3.Connection, invoice_id: str, actor: str,
+                    deductions: list[dict] | None = None) -> dict:
+    """`deductions` None keeps the bill's last deductions, so re-preparing after an expiry or a failed payment
+    never falls back to the full amount. A list (even empty) sets them, replacing an unsent proposal; the new
+    amount always needs its own approval.
+    """
     with db.immediate(conn):
         inv = db.row(conn, "SELECT * FROM invoices WHERE invoice_id=?", (invoice_id,))
         if inv is None:
@@ -88,9 +106,21 @@ def create_proposal(conn: sqlite3.Connection, invoice_id: str, actor: str) -> di
             " AND state IN ('READY_FOR_APPROVAL','AUTHORIZED')",
             (invoice_id, ts),
         )
+        replaced = None
+        if deductions is not None:
+            replaced = db.row(conn, "SELECT proposal_id, state FROM payment_proposals WHERE invoice_id=?"
+                                    " AND state IN ('READY_FOR_APPROVAL','AUTHORIZED') AND NOT EXISTS"
+                                    " (SELECT 1 FROM payment_attempts a"
+                                    "  WHERE a.proposal_id=payment_proposals.proposal_id)", (invoice_id,))
+        items = _last_deductions(conn, invoice_id) if deductions is None else deductions
+        if inv["stated_total_paise"] is not None:
+            ded.check_payable(inv["stated_total_paise"], items)
+        if replaced:
+            conn.execute("UPDATE payment_proposals SET state='CANCELLED' WHERE proposal_id=?",
+                         (replaced["proposal_id"],))
         proposal_id = db.new_id("prop")
         expires_at = ts + get_settings().approval_ttl_seconds
-        snapshot = build_snapshot(conn, invoice_id, proposal_id, expires_at)
+        snapshot = build_snapshot(conn, invoice_id, proposal_id, expires_at, items)
         if snapshot["beneficiary_id"] is None or snapshot["amount_paise"] is None:
             raise NiptaError("NOT_ELIGIBLE", "No approved beneficiary or amount for this invoice")
         h = snapshot_hash(snapshot)
@@ -108,7 +138,9 @@ def create_proposal(conn: sqlite3.Connection, invoice_id: str, actor: str) -> di
                              detail=existing or {}) from exc
         db.audit(conn, actor, "PROPOSAL_CREATED", proposal_id,
                  {"invoice_id": invoice_id, "snapshot_hash": h, "amount_paise": snapshot["amount_paise"],
-                  "dispatch_mode": snapshot["dispatch_mode"]}, batch_id=inv["batch_id"])
+                  "dispatch_mode": snapshot["dispatch_mode"],
+                  **({"deductions": items, "invoice_total_paise": inv["stated_total_paise"]} if items else {}),
+                  **({"replaced": replaced} if replaced else {})}, batch_id=inv["batch_id"])
     return get_proposal(conn, proposal_id)
 
 
@@ -120,11 +152,17 @@ def get_proposal(conn: sqlite3.Connection, proposal_id: str) -> dict:
     return p
 
 
+def _rebuild(conn: sqlite3.Connection, proposal: dict) -> dict:
+    stored = json.loads(proposal["snapshot_json"]) if "snapshot_json" in proposal else proposal["snapshot"]
+    return build_snapshot(conn, proposal["invoice_id"], proposal["proposal_id"], proposal["expires_at"],
+                          stored.get("deductions"))
+
+
 def freshness_error(conn: sqlite3.Connection, proposal: dict) -> str | None:
     """Rebuild the snapshot from live rows. Returns APPROVAL_EXPIRED / APPROVAL_STALE or None."""
     if db.now() > proposal["expires_at"]:
         return "APPROVAL_EXPIRED"
-    rebuilt = build_snapshot(conn, proposal["invoice_id"], proposal["proposal_id"], proposal["expires_at"])
+    rebuilt = _rebuild(conn, proposal)
     if snapshot_hash(rebuilt) != proposal["snapshot_hash"]:
         return "APPROVAL_STALE"
     return None
@@ -132,7 +170,7 @@ def freshness_error(conn: sqlite3.Connection, proposal: dict) -> str | None:
 
 def _changed_fields(conn: sqlite3.Connection, proposal: dict) -> list[str]:
     stored = json.loads(proposal["snapshot_json"]) if "snapshot_json" in proposal else proposal["snapshot"]
-    rebuilt = build_snapshot(conn, proposal["invoice_id"], proposal["proposal_id"], proposal["expires_at"])
+    rebuilt = _rebuild(conn, proposal)
     return sorted(k for k in set(stored) | set(rebuilt) if stored.get(k) != rebuilt.get(k))
 
 

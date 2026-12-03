@@ -82,8 +82,9 @@ async function loadHealth() {
   const caps = h.capabilities;
   state.caps = caps;
   renderDemoTools();
+  $("#micBtn").hidden = caps.sarvam_stt !== "LIVE";
   $("#voiceHint").textContent = caps.sarvam_stt === "LIVE"
-    ? "Speak or type in Kannada, Hindi or English. Tap the mic again to send. Asking never pays."
+    ? "Kannada, Hindi or English. Try “Which bills are ready?” Asking never pays."
     : "Type in Kannada, Hindi or English (voice is off). Asking never pays.";
   const el = $("#capabilities");
   el.innerHTML = Object.entries(CAP_LABELS).map(([k, label]) => {
@@ -131,6 +132,10 @@ function renderSignedOut() {
 }
 
 function signOut() {
+  finishTake(false);
+  stopSpeaking();
+  closeDock();
+  $("#agentReply").innerHTML = "";
   state.token = null;
   state.operator = null;
   try { sessionStorage.removeItem("nipta.token"); sessionStorage.removeItem("nipta.operator"); } catch (_) {}
@@ -456,7 +461,7 @@ async function showInvoice(id) {
         <span class="chip ${DECISION_CLASS[d.decision]}">${esc(d.decision_label)}</span>
         <a class="small" href="#" id="openSource">Original document</a>
         <button class="secondary" id="rerun" data-auth>Re-run checks</button>
-        ${d.decision === "ELIGIBLE" && !d.proposal ? `<button id="propose" data-auth>Prepare payment</button>` : ""}
+        ${d.decision === "ELIGIBLE" && !d.proposal ? `<button id="propose" data-auth>Prepare payment</button><button class="secondary" data-mic data-auth>🎤 Pay by voice</button>` : ""}
         ${d.findings.some((f) => f.code === "VENDOR_UNRESOLVED" && f.status === "OPEN") ? `<button id="approveVendorBtn" data-auth>Approve this vendor…</button>` : ""}
       </div>
     </div>
@@ -498,6 +503,7 @@ async function showInvoice(id) {
       toast(`Marked reviewed. ${id} is now ${inv.decision}.`);
     } catch (err) { toast(err.message); }
   });
+  bindMic(el);
   $("#openSource").onclick = (ev) => { ev.preventDefault(); openSource(id); };
   $("#backHome").onclick = () => {
     stopPolling();
@@ -682,6 +688,11 @@ function renderProposal(p) {
       <div class="small muted" style="font-weight:700">Pay</div>
       <div class="payee">${esc(p.vendor)}</div>
       <div class="amount">${esc(p.amount_display)}</div>
+      ${p.deductions.length ? `<dl class="deductions">
+        <dt>Bill total</dt><dd>${esc(p.invoice_total_display)}</dd>
+        ${p.deductions.map((x, i) => `<dt>Less: ${esc(x.label)}${!a && p.state === "READY_FOR_APPROVAL"
+          ? ` <button class="link" data-drop="${i}" data-auth aria-label="Remove deduction: ${esc(x.label)}">Remove</button>` : ""}</dt><dd>−${esc(x.amount_display)}</dd>`).join("")}
+      </dl>` : ""}
       <div>to saved account <strong class="mono">${esc(p.beneficiary_display)}</strong> · invoice ${esc(p.invoice_number)}</div>
       <div class="warn-row"><span class="chip ${p.verification_label.startsWith("Live") ? "ok" : "warn"}">${esc(p.verification_label)}</span></div>
     </div>
@@ -703,6 +714,7 @@ function renderProposal(p) {
       ${p.state === "AUTHORIZED" && !a ? `<button id="executeBtn" data-auth>Execute approved payout</button>` : ""}
       ${a && a.status === "REQUEST_RESERVED" && !a.dispatch_started_at && p.dispatch_mode === "CASHFREE_SANDBOX" ? `<button id="executeBtn" data-auth>Send reserved payout (same transfer ID)</button>` : ""}
       ${a && !TERMINAL.has(a.status) ? `<button id="refreshStatus" class="secondary">Check status</button>` : ""}
+      ${!a && p.state === "READY_FOR_APPROVAL" ? `<button class="secondary" data-mic data-auth>🎤 Say deductions</button>` : ""}
       <button id="speak" class="secondary" data-auth>Speak status</button>
     </div>
     ${cashfreeDetails(a)}
@@ -726,6 +738,12 @@ function renderProposal(p) {
       refreshBatch();
     } catch (err) { toast(err.message); refreshBatch(); }
   };
+  bindMic(el);
+  el.querySelectorAll("[data-drop]").forEach((b) => b.onclick = async () => {
+    const deductions = p.deductions.filter((_, i) => i !== Number(b.dataset.drop)).map(({ kind, amount_paise }) => ({ kind, amount_paise }));
+    try { renderProposal(await api(`/api/invoices/${p.invoice_id}/proposal?${lq()}`, { method: "POST", json: { deductions } })); refreshBatch(); }
+    catch (err) { toast(err.message); }
+  });
   const rs = $("#refreshStatus");
   if (rs) rs.onclick = () => loadProposal(p.proposal_id);
   $("#speak").onclick = () => speak("proposal", p.proposal_id);
@@ -748,69 +766,176 @@ async function speak(kind, id) {
 
 // ---- agent ----------------------------------------------------------------------
 
-$("#agentForm").addEventListener("submit", async (e) => {
+$("#agentForm").addEventListener("submit", (e) => {
   e.preventDefault();
   const text = $("#agentText").value.trim();
   if (!text || !state.batchId) return;
-  const out = $("#agentReply");
-  out.textContent = "…";
-  try {
-    renderAgentReply(await api("/api/agent/message", { method: "POST", json: { batch_id: state.batchId, text, language: state.lang } }));
-  } catch (err) { out.textContent = err.message; }
+  $("#agentText").value = "";
+  ask(text, { language: state.lang, invoice_id: state.selected });
 });
 
-function renderAgentReply(r) {
-  const out = $("#agentReply");
-  out.innerHTML =
-    (r.transcript !== undefined ? `<div class="heard">“${esc(r.transcript)}”${r.language_code ? ` · ${esc(r.language_code)}` : ""}</div>` : "") +
-    `${esc(r.reply)}<div class="calls">${esc(r.router || "")}${r.router_note ? " · " + esc(r.router_note) : ""} · ${r.tool_calls.map((c) => `${esc(c.tool)}(${esc(c.invoice_id || "")}) ${esc(c.outcome)}`).join(", ") || "no tools"}</div>`;
+// One turn of the conversation: what was said (or typed), then the answer under it.
+function addTurn(text, spoken) {
+  const turn = document.createElement("div");
+  turn.className = "turn";
+  turn.innerHTML = `<div class="said"><span class="small muted">You ${spoken ? "said" : "typed"}</span><div class="said-text"></div>
+    <button type="button" class="link small">Edit and ask again</button></div><div class="answer"></div>`;
+  turn.querySelector(".said-text").textContent = text;
+  turn.querySelector("button").onclick = () => { const i = $("#agentText"); i.value = text; i.focus(); };
+  const box = $("#agentReply");
+  box.append(turn);
+  while (box.children.length > 20) box.firstChild.remove();
+  box.scrollTop = box.scrollHeight;
+  return turn;
+}
+
+async function ask(text, { language, invoice_id, speak = false }) {
+  const answer = addTurn(text, speak).querySelector(".answer");
+  answer.textContent = "Nipta is thinking…";
+  try {
+    const r = await api("/api/agent/message", { method: "POST", json: { batch_id: state.batchId, text, language, invoice_id, speak } });
+    renderAgentReply(r, answer);
+  } catch (err) { answer.innerHTML = `<span class="bad-text">${esc(err.message)}</span>`; }
+  $("#agentReply").scrollTop = $("#agentReply").scrollHeight;
+}
+
+function renderAgentReply(r, answer) {
+  answer.innerHTML = `${esc(r.reply)}<details class="calls"><summary>How this was answered</summary>${esc(r.router || "")}${r.router_note ? " · " + esc(r.router_note) : ""} · ${r.tool_calls.map((c) => `${esc(c.tool)}(${esc(c.invoice_id || "")}) ${esc(c.outcome)}`).join(", ") || "no tools"}</details>`;
   if (r.reply_audio_b64) {
     const bytes = Uint8Array.from(atob(r.reply_audio_b64), (ch) => ch.charCodeAt(0));
-    new Audio(URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }))).play().catch(() => {});
+    stopSpeaking();
+    voice.player = new Audio(URL.createObjectURL(new Blob([bytes], { type: "audio/wav" })));
+    voice.player.play().catch(() => {});
   }
-  if (r.proposals && r.proposals.length) {
-    refreshBatch().then(() => showInvoice(r.proposals[0].invoice_id));
-  } else loadActivity();
+  if (r.proposals && r.proposals.length) refreshBatch().then(() => showInvoice(r.proposals[0].invoice_id));
+  else loadActivity();
 }
 
-// ---- voice questions (Sarvam speech-to-text) ----------------------------------
+// ---- voice (Sarvam speech-to-text, with live text while talking) ---------------
 
-const voice = { rec: null, chunks: [], timer: null };
+const voice = { take: null, starting: false, player: null };
+const MAX_TAKE_MS = 25000, LIVE_EVERY_MS = 2000, SPEECH_LEVEL = 0.02;
+
+function stopSpeaking() { if (voice.player) { voice.player.pause(); voice.player = null; } }
+function bindMic(root) { root.querySelectorAll("[data-mic]").forEach((b) => { b.onclick = toggleRecording; }); }
+function toggleRecording() {
+  if (!state.batchId || voice.starting) return;
+  if (voice.take) { finishTake(true); return; }
+  voice.starting = true;
+  startRecording().finally(() => { voice.starting = false; });
+}
+
+function dock(status, text, buttons) {
+  $("#voiceDock").hidden = false;
+  $("#dockStatus").textContent = status;
+  $("#dockText").textContent = text;
+  $("#dockSend").hidden = buttons !== "recording";
+  if (buttons !== "recording") $("#dockTime").textContent = "";
+  $("#dockCancel").hidden = !buttons;
+  $("#dockCancel").textContent = buttons === "recording" ? "Cancel" : "Close";
+}
+function closeDock() { $("#voiceDock").hidden = true; $("#dockTime").textContent = ""; }
+function showRecording(on) {
+  $("#micBtn").classList.toggle("recording", on);
+  $("#micLabel").textContent = on ? "Done, send" : "Speak to Nipta";
+  document.querySelectorAll("[data-mic]").forEach((b) => {
+    if (on) b.dataset.label = b.textContent;
+    b.textContent = on ? "Done, send" : (b.dataset.label || b.textContent);
+  });
+  $("#voiceDock").classList.toggle("recording", on);
+}
 
 async function startRecording() {
-  if (!navigator.mediaDevices || !window.MediaRecorder) { toast("This browser cannot record audio"); return; }
+  if (!navigator.mediaDevices || !window.MediaRecorder) { dock("This browser can't record audio. Type your question instead.", "", "close"); return; }
+  stopSpeaking();
+  dock("Waiting for the microphone…", "Allow the microphone if your browser asks.", null);
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-  catch (_) { toast("Microphone permission denied"); return; }
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+  catch (err) {
+    dock("No microphone", err.name === "NotFoundError" ? "No microphone was found on this computer."
+      : "Microphone access is blocked. Allow it from the icon in the address bar, then try again.", "close");
+    return;
+  }
   const type = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"].find((t) => MediaRecorder.isTypeSupported(t)) || "";
-  voice.rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
-  voice.chunks = [];
-  voice.rec.ondataavailable = (e) => e.data.size && voice.chunks.push(e.data);
-  voice.rec.onstop = async () => {
-    stream.getTracks().forEach((t) => t.stop());
-    $("#micBtn").classList.remove("recording");
-    clearTimeout(voice.timer);
-    const blob = new Blob(voice.chunks, { type: voice.rec.mimeType || "audio/webm" });
-    voice.rec = null;
-    if (!blob.size) return;
-    const ext = blob.type.includes("ogg") ? "ogg" : blob.type.includes("mp4") ? "m4a" : "webm";
-    const fd = new FormData();
-    fd.append("audio", blob, `question.${ext}`);
-    fd.append("batch_id", state.batchId);
-    fd.append("language", "auto");
-    $("#agentReply").textContent = "Listening…";
-    try { renderAgentReply(await api("/api/agent/voice", { method: "POST", body: fd })); }
-    catch (err) { $("#agentReply").textContent = err.message; }
-  };
-  voice.rec.start();
-  $("#micBtn").classList.add("recording");
-  voice.timer = setTimeout(() => voice.rec && voice.rec.stop(), 25000);
+  const rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+  // billId: the bill open when they started talking.
+  const take = { rec, stream, chunks: [], started: Date.now(), billId: state.selected, heard: false, text: "", sending: false, done: false };
+  voice.take = take;
+  rec.ondataavailable = (e) => e.data.size && take.chunks.push(e.data);
+  rec.start(500);  // small pieces, so the words so far can be transcribed while still talking
+  take.audio = new AudioContext();
+  const meter = take.audio.createAnalyser();
+  take.audio.createMediaStreamSource(stream).connect(meter);
+  const buf = new Float32Array(meter.fftSize);
+  showRecording(true);
+  dock("Listening… speak now", "Your words will appear here.", "recording");
+  take.tick = setInterval(() => {
+    meter.getFloatTimeDomainData(buf);
+    const level = Math.sqrt(buf.reduce((t, v) => t + v * v, 0) / buf.length);
+    if (level > SPEECH_LEVEL) take.heard = true;
+    $("#meterBar").style.width = `${Math.min(100, level * 500)}%`;
+    const ms = Date.now() - take.started;
+    $("#dockTime").textContent = `0:${String(Math.floor(ms / 1000)).padStart(2, "0")} / 0:${MAX_TAKE_MS / 1000}`;
+    if (!take.heard && ms > 4000) $("#dockStatus").textContent = "I can't hear anything. Check your microphone.";
+    else if (take.heard) $("#dockStatus").textContent = "Listening…";
+    if (ms > MAX_TAKE_MS) finishTake(true);
+  }, 80);
+  take.live = setInterval(() => liveText(take), LIVE_EVERY_MS);
 }
 
-$("#micBtn").addEventListener("click", () => {
-  if (!state.batchId) return;
-  if (voice.rec) voice.rec.stop(); else startRecording();
-});
+function takeForm(take, final) {
+  const blob = new Blob(take.chunks, { type: take.rec.mimeType || "audio/webm" });
+  const ext = blob.type.includes("ogg") ? "ogg" : blob.type.includes("mp4") ? "m4a" : "webm";
+  const fd = new FormData();
+  fd.append("audio", blob, `question.${ext}`);
+  fd.append("batch_id", state.batchId);
+  fd.append("language", "auto");
+  fd.append("final", final);
+  return fd;
+}
+
+async function liveText(take) {
+  if (take.sending || take.done || !take.heard || !take.chunks.length) return;
+  take.sending = true;
+  try {
+    const r = await api("/api/speech/transcribe", { method: "POST", body: takeForm(take, false) });
+    if (!take.done && r.transcript) { take.text = r.transcript; $("#dockText").textContent = r.transcript; }
+  } catch (_) { /* live text is a preview; the final transcription reports errors */ }
+  take.sending = false;
+}
+
+async function finishTake(send) {
+  const take = voice.take;
+  if (!take) return;
+  voice.take = null;
+  take.done = true;
+  clearInterval(take.tick);
+  clearInterval(take.live);
+  const stopped = new Promise((r) => { take.rec.onstop = r; });
+  if (take.rec.state !== "inactive") { take.rec.stop(); await stopped; }
+  take.stream.getTracks().forEach((t) => t.stop());
+  take.audio.close();
+  $("#meterBar").style.width = "0";
+  showRecording(false);
+  if (!send || !state.token) { closeDock(); return; }
+  if (!take.heard) { dock("I didn't hear anything", "Check your microphone and try again.", "close"); return; }
+  dock("Writing down what you said…", take.text, null);
+  let r;
+  try { r = await api("/api/speech/transcribe", { method: "POST", body: takeForm(take, true) }); }
+  catch (err) { dock("That didn't work", `${err.message}. Try again or type your question.`, "close"); return; }
+  if (r.not_heard) { dock("Not clear", r.not_heard, "close"); return; }
+  if (voice.take || voice.starting) return;  // they already started talking again
+  dock("You said", r.transcript, null);
+  await ask(r.transcript, { language: r.reply_language, invoice_id: take.billId, speak: true });
+  if (voice.take || voice.starting) return;
+  const last = $("#agentReply").lastElementChild;
+  const reply = last && last.querySelector(".answer").firstChild;
+  dock(`You said: “${r.transcript}”`, reply ? reply.textContent : "", "close");
+}
+
+$("#micBtn").addEventListener("click", toggleRecording);
+$("#dockSend").addEventListener("click", () => finishTake(true));
+$("#dockCancel").addEventListener("click", () => { stopSpeaking(); if (voice.take) finishTake(false); else closeDock(); });
 
 // ---- vendor approval ----------------------------------------------------------
 
@@ -948,7 +1073,7 @@ async function openBulkReview(mode) {
   $("#bulkRows").innerHTML = items.map((i) => `<tr data-pid="${esc(i.proposal_id)}">
       <td><input type="checkbox" class="bulk-pick" ${i.expired ? "disabled" : "checked"} data-amount="${i.amount_paise}" data-hash="${esc(i.snapshot_hash)}"></td>
       <td>${esc(i.vendor)}</td><td class="mono small">${esc(i.invoice_number || i.invoice_id)}</td>
-      <td class="mono">${esc(i.beneficiary_display)}</td><td class="num">${esc(i.amount_display)}</td>
+      <td class="mono">${esc(i.beneficiary_display)}</td><td class="num">${esc(i.amount_display)}${i.deductions.length ? `<div class="small muted">of ${esc(i.invoice_total_display)}: ${i.deductions.map((x) => `−${esc(x.amount_display)} ${esc(x.label)}`).join(", ")}</div>` : ""}</td>
       <td class="small">${esc(MODE[i.dispatch_mode] || i.dispatch_mode)}</td>
       <td class="small ${i.expired ? "bad-text" : "muted"}">${i.expired ? "Expired: prepare again" : esc(i.verification_label)}</td></tr>`).join("");
   const picked = () => [...document.querySelectorAll("#bulkRows .bulk-pick:checked")];
@@ -1072,7 +1197,7 @@ function describe(e) {
     case "PIPELINE_STEP": return `${d.invoice_id || ""}: ${d.summary || d.step}${d.reason_codes && d.reason_codes.length ? " → " + d.reason_codes.join(", ") : ""}`;
     case "AGENT_TOOL": return `Agent ${d.tool}(${d.invoice_id || ""}) ${d.outcome}${d.reason_codes && d.reason_codes.length ? " · " + d.reason_codes.join(", ") : ""}`;
     case "AGENT_CAP_REACHED": return `Agent stopped at ${d.cap} tool calls`;
-    case "PROPOSAL_CREATED": return `Proposal for ${d.invoice_id}: ${inr(d.amount_paise)} (${d.dispatch_mode})`;
+    case "PROPOSAL_CREATED": return `Proposal for ${d.invoice_id}: ${inr(d.amount_paise)}${d.deductions ? ` after ${d.deductions.map((x) => `${inr(x.amount_paise)} ${x.kind.toLowerCase()}`).join(", ")} off ${inr(d.invoice_total_paise)}` : ""} (${d.dispatch_mode})`;
     case "PROPOSAL_APPROVED": return `Approved ${d.invoice_id}, hash ${String(d.snapshot_hash).slice(0, 12)}…`;
     case "PROPOSAL_STALE": return `Approval stale: ${(d.changed_fields || []).join(", ")}`;
     case "PAYMENT_RESERVED": return `Reserved ${d.transfer_id} (${inr(d.amount_paise)})`;

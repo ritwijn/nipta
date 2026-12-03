@@ -252,7 +252,8 @@ To see what's switched on in your own setup, run `./run.sh --check` or look at t
 - **A bank account printed on a bill is a claim, not an instruction.** Nipta pays only the account saved for that vendor,
   and a changed account blocks the bill even if it passes verification.
 - **No payment without your click.** The approval is bound to the exact bill, account, amount and checks; if any of them
-  change, you approve again. Voice can't approve.
+  change, you approve again. Voice can
+  prepare a payment and its deductions, but can't approve.
 - **One payment, however many retries.** One attempt per approval, one transfer ID, saved before the request goes out.
 - **"Pending" is not "paid".** Only a verified success is posted as settled. A reversal is a new entry, and history is never
   deleted.

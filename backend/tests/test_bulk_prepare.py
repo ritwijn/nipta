@@ -49,12 +49,17 @@ def test_valid_bills_answer_moves_sent_bills_out_of_ready(conn, cashfree):
     p = approval.create_proposal(conn, "INV-A", "OP")
     approval.approve(conn, p["proposal_id"], "OP", p["snapshot_hash"])
     execution.execute_approved_payout(conn, p["proposal_id"], "OP")
-    for lang, ready, sent in (("en", "1 ready to pay", "1 already paid or sent"),
-                              ("kn", "1 ಪಾವತಿಗೆ ಸಿದ್ಧ", "ಈಗಾಗಲೇ ಪಾವತಿಸಲಾಗಿದೆ"),
-                              ("hi", "1 भुगतान के लिए तैयार", "भुगतान हो चुका")):
-        reply = agent.handle_message(conn, "OP", conn.batch_id, {"en": "Which bills are valid?",
-                                     "kn": "ಯಾವ ಬಿಲ್‌ಗಳು ಸರಿಯಾಗಿವೆ?", "hi": "कौन से बिल सही हैं?"}[lang], lang)["reply"]
-        assert ready in reply and sent in reply, reply
+    ask = lambda text, lang: agent.handle_message(conn, "OP", conn.batch_id, text, lang)["reply"]
+    for text, lang, ready in (("Which bills are valid?", "en", "1 ready to pay"),
+                              ("ಯಾವ ಬಿಲ್‌ಗಳು ಸರಿಯಾಗಿವೆ?", "kn", "1 ಪಾವತಿಗೆ ಸಿದ್ಧ"),
+                              ("कौन से बिल सही हैं?", "hi", "1 भुगतान के लिए तैयार")):
+        reply = ask(text, lang)
+        assert ready in reply and "INV-E" in reply and "INV-A" not in reply, reply  # sent, so no longer ready
+    paid = ask("Which bills were already paid?", "en")
+    assert "1 paid or sent" in paid and "INV-A" in paid and "INV-E" not in paid
+    for lang, sent in (("en", "1 already paid or sent"), ("kn", "ಈಗಾಗಲೇ ಪಾವತಿಸಲಾಗಿದೆ"), ("hi", "भुगतान हो चुका")):
+        reply = agent.handle_message(conn, "OP", conn.batch_id, "summary", lang)["reply"]
+        assert sent in reply
         line_a = next(l for l in reply.splitlines() if "INV-A" in l)
         assert "Eligible for payment" not in line_a and "ಪಾವತಿಗೆ ಅರ್ಹ" not in line_a
 

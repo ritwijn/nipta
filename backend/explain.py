@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from . import db
+from . import db, deductions
 from .rules.normalize import format_inr
 
 DECISION = {
@@ -239,7 +239,18 @@ def batch_summary(conn: sqlite3.Connection, batch_id: str) -> dict:
     return {"total": sum(by_decision.values()), "by_decision": by_decision, "by_finding_code": by_code}
 
 
-def explain_batch(conn: sqlite3.Connection, batch_id: str, lang: str = "en") -> str:
+GROUP_HEAD = {
+    "ELIGIBLE": {"en": "{n} ready to pay ({total}):", "kn": "{n} ಪಾವತಿಗೆ ಸಿದ್ಧ ({total}):",
+                 "hi": "{n} भुगतान के लिए तैयार ({total}):"},
+    "REVIEW": {"en": "{n} need review ({total}):", "kn": "{n} ಪರಿಶೀಲನೆ ಅಗತ್ಯ ({total}):",
+               "hi": "{n} की समीक्षा आवश्यक ({total}):"},
+    "BLOCKED": {"en": "{n} blocked ({total}):", "kn": "{n} ತಡೆಹಿಡಿಯಲಾಗಿದೆ ({total}):", "hi": "{n} रोके गए ({total}):"},
+    "SENT": {"en": "{n} paid or sent ({total}):", "kn": "{n} ಪಾವತಿಸಲಾಗಿದೆ ಅಥವಾ ಕಳುಹಿಸಲಾಗಿದೆ ({total}):",
+             "hi": "{n} का भुगतान हुआ या भेजा गया ({total}):"},
+}
+
+
+def explain_batch(conn: sqlite3.Connection, batch_id: str, lang: str = "en", only: str | None = None) -> str:
     """Which invoices are valid, which need review, which are blocked, and which are already paid or sent."""
     lang = _lang(lang)
     invs = db.rows(conn, "SELECT i.*, v.display_name FROM invoices i LEFT JOIN vendors v ON v.vendor_id=i.vendor_id"
@@ -257,6 +268,13 @@ def explain_batch(conn: sqlite3.Connection, batch_id: str, lang: str = "en") -> 
     head = SUMMARY_HEAD[lang].format(n=len(invs), e=count["ELIGIBLE"], r=count["REVIEW"], b=count["BLOCKED"])
     if sent:
         head += SUMMARY_SENT[lang].format(s=len(sent))
+    if only:
+        invs = [i for i in invs if ("SENT" if i["invoice_id"] in sent else i["decision"]) == only]
+        total = sum(sent[i["invoice_id"]]["amount_paise"] if only == "SENT" else i["stated_total_paise"] or 0
+                    for i in invs)
+        head = GROUP_HEAD[only][lang].format(n=len(invs), total=format_inr(total))
+        if not invs:
+            head = head.replace(f" ({format_inr(total)}):", ".")
     lines = [head]
     order = {"ELIGIBLE": 0, "REVIEW": 1, "BLOCKED": 2}
     for inv in sorted(invs, key=lambda i: (3 if i["invoice_id"] in sent else order[i["decision"]])):
@@ -265,7 +283,7 @@ def explain_batch(conn: sqlite3.Connection, batch_id: str, lang: str = "en") -> 
             a = sent[inv["invoice_id"]]
             lines.append(f"• {SENT_LABEL[lang]}: {name} — {STATUS.get(a['status'], {}).get(lang, a['status'])} ({a['transfer_id']})")
             continue
-        head_line = f"{DECISION[inv['decision']][lang]}: {name}"
+        head_line = name if only else f"{DECISION[inv['decision']][lang]}: {name}"
         f = db.row(conn, "SELECT * FROM findings WHERE invoice_id=? AND status='OPEN'"
                          " ORDER BY CASE severity WHEN 'BLOCK' THEN 0 ELSE 1 END, created_at LIMIT 1",
                    (inv["invoice_id"],))
@@ -306,4 +324,6 @@ def explain_proposal(conn: sqlite3.Connection, proposal_id: str, lang: str = "en
         "AUTHORIZED": {"en": "Approved; press Execute to send it.", "kn": "ಅನುಮೋದಿಸಲಾಗಿದೆ; ಕಳುಹಿಸಲು Execute ಒತ್ತಿರಿ.",
                        "hi": "स्वीकृत; भेजने के लिए Execute दबाएँ।"},
     }.get(p["state"], {}).get(lang, p["state"])
-    return f"{format_inr(snap['amount_paise'])} → ••{snap['beneficiary_account_last4']}: {msg}"
+    head = (deductions.describe(snap["invoice_total_paise"], snap["deductions"], lang)
+            if snap.get("deductions") else "")
+    return f"{head}{format_inr(snap['amount_paise'])} → ••{snap['beneficiary_account_last4']}: {msg}"

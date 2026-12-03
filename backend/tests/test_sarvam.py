@@ -166,7 +166,7 @@ def test_voice_question_kannada(client, conn, sarvam_mock):
     assert r.status_code == 200, r.text
     out = r.json()
     assert out["transcript"] == "ಯಾವ ಬಿಲ್‌ಗಳು ಸರಿಯಾಗಿವೆ?" and out["reply_language"] == "kn"
-    assert [c["tool"] for c in out["tool_calls"]] == ["rank_eligible_invoices"]
+    assert [c["tool"] for c in out["tool_calls"]] == ["list_bills"]
     assert "ಪಾವತಿಗೆ ಸಿದ್ಧ" in out["reply"] and "INV-E" in out["reply"]  # grounded Kannada overview
     assert base64.b64decode(out["reply_audio_b64"]) == b"RIFFwav"
     stt = sarvam_mock.bodies("/speech-to-text")[0].content.decode(errors="replace")
@@ -198,9 +198,9 @@ def test_voice_disabled(client, sarvam_mock):
 ])
 def test_which_invoices_are_valid(conn, text, lang, expect):
     out = agent.handle_message(conn, "OP", conn.batch_id, text, lang)
-    assert [c["tool"] for c in out["tool_calls"]] == ["rank_eligible_invoices"]
+    assert [c["tool"] for c in out["tool_calls"]] == ["list_bills"]
     assert expect in out["reply"]
-    assert "INV-D" in out["reply"] and "INV-B" in out["reply"]  # blocked ones listed with their reason
+    assert "INV-E" in out["reply"] and "INV-D" not in out["reply"] and "INV-B" not in out["reply"]  # only what was asked
 
 
 def test_chat_router_endpoint(conn, sarvam_mock):
@@ -330,7 +330,7 @@ def test_process_reports_new_invoice_ids_and_upload_flag(client, conn, sarvam_mo
 ])
 def test_how_many_safe_today_keyword_router(conn, text, lang, expect):
     out = agent.handle_message(conn, "OP", conn.batch_id, text, lang)
-    assert [c["tool"] for c in out["tool_calls"]] == ["rank_eligible_invoices"]
+    assert [c["tool"] for c in out["tool_calls"]] == ["list_bills"]
     assert expect in out["reply"]
 
 
@@ -384,3 +384,64 @@ def test_multiple_upload_with_one_duplicate_and_one_bad_type(client, conn, sarva
     only_bad = client.post(f"/api/batches/{conn.batch_id}/documents",
                            files=[("files", ("photo.heic", io.BytesIO(b"heic"), "image/heic"))])
     assert only_bad.status_code == 400 and only_bad.json()["error"] == "UPLOAD_REJECTED"
+
+
+@pytest.mark.parametrize("text,lang,shown,hidden", [
+    ("Which are ready?", "en", {"INV-A", "INV-E"}, {"INV-B", "INV-C", "INV-D", "INV-F"}),
+    ("कौन से बिल तैयार हैं?", "hi", {"INV-A", "INV-E"}, {"INV-B", "INV-C", "INV-D", "INV-F"}),
+    ("ಯಾವ ಬಿಲ್‌ಗಳು ಸಿದ್ಧವಾಗಿವೆ?", "kn", {"INV-A", "INV-E"}, {"INV-B", "INV-C", "INV-D", "INV-F"}),
+    ("Which are blocked?", "en", {"INV-B", "INV-D"}, {"INV-A", "INV-C", "INV-E", "INV-F"}),
+    ("Which need review?", "en", {"INV-C", "INV-F"}, {"INV-B", "INV-D", "INV-E"}),
+    ("Which are not ready?", "en", {"INV-A", "INV-B", "INV-C"}, set()),
+    ("Which are ready and which are blocked?", "en", {"INV-A", "INV-B"}, set()),
+])
+def test_list_question_shows_only_the_group_asked_for(conn, text, lang, shown, hidden):
+    out = agent.handle_message(conn, "OP", conn.batch_id, text, lang)  # keyword fallback
+    # INV-C's explanation legitimately names the bill it may duplicate, so look at each line's own bill.
+    listed = {l.split("·")[0].split(":")[-1].strip("• ") for l in out["reply"].splitlines() if "·" in l}
+    assert shown <= listed and not hidden & listed, out["reply"]
+    if hidden:
+        assert "Decision aid" not in out["reply"]
+
+
+def test_sarvam_chooses_the_group(conn, sarvam_mock):
+    live(sarvam_chat_enabled=True)
+    sarvam_mock.tool_calls = [{"function": {"name": "list_bills", "arguments": '{"group": "READY"}'}}]
+    out = agent.handle_message(conn, "OP", conn.batch_id, "Anything good to go?", "en")
+    assert out["router"] == "SARVAM_CHAT" and len(sarvam_mock.bodies("/v1/chat/completions")) == 1
+    assert "2 ready to pay" in out["reply"] and "INV-D" not in out["reply"]
+    # Even wording the keyword patterns recognise goes to Sarvam.
+    out = agent.handle_message(conn, "OP", conn.batch_id, "Which are ready?", "en")
+    assert out["router"] == "SARVAM_CHAT" and len(sarvam_mock.bodies("/v1/chat/completions")) == 2
+
+
+def test_invented_group_is_rejected(conn):
+    out = agent.handle_message(conn, "OP", conn.batch_id, "x", planned_calls=[
+        {"name": "list_bills", "arguments": {"group": "EVERYTHING"}}])
+    assert out["tool_calls"][0]["reason_codes"] == ["INVALID_ARGUMENTS"]
+
+
+def test_browser_codec_suffix_is_not_sent_to_sarvam(client, conn, sarvam_mock):
+    """Chrome records audio/webm;codecs=opus, which Sarvam rejects with HTTP 400."""
+    live(sarvam_stt_enabled=True)
+    r = client.post("/api/speech/transcribe", data={"batch_id": conn.batch_id, "final": "false"},
+                    files={"audio": ("q.webm", io.BytesIO(b"x"), "audio/webm;codecs=opus")})
+    assert r.json()["transcript"] == "ಯಾವ ಬಿಲ್‌ಗಳು ಸರಿಯಾಗಿವೆ?" and r.json()["reply_language"] == "kn"
+    sent = sarvam_mock.bodies("/speech-to-text")[0].content.decode(errors="replace")
+    assert "Content-Type: audio/webm\r\n" in sent and "codecs" not in sent
+    assert db.rows(conn, "SELECT * FROM audit_events WHERE action='VOICE_TRANSCRIBED'") == []  # preview only
+
+
+def test_silence_guess_is_dropped(client, conn, monkeypatch):
+    live(sarvam_stt_enabled=True)
+    monkeypatch.setattr(sarvam, "transcribe", lambda *a: {
+        "transcript": "ஆமாம்.", "language_code": "ta-IN", "language_probability": 0.14, "request_id": "r"})
+    r = client.post("/api/speech/transcribe", data={"batch_id": conn.batch_id},
+                    files={"audio": ("q.webm", io.BytesIO(b"x"), "audio/webm")}).json()
+    assert r["transcript"] == "" and r["not_heard"]
+
+
+def test_transcribe_needs_session(client, conn):
+    client.headers.pop("Authorization")
+    assert client.post("/api/speech/transcribe", data={"batch_id": "b"},
+                       files={"audio": ("q.webm", io.BytesIO(b"x"))}).status_code == 401

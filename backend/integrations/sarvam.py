@@ -322,7 +322,8 @@ def transcribe(audio: bytes, filename: str, mime: str, language: str | None = No
             resp = c.post(
                 "/speech-to-text",
                 headers=_key_headers(),
-                files={"file": (filename, audio, mime or "application/octet-stream")},
+                # Browsers record "audio/webm;codecs=opus"; Sarvam refuses any MIME type with parameters.
+                files={"file": (filename, audio, (mime or "").split(";")[0].strip() or "application/octet-stream")},
                 data={"model": s.sarvam_stt_model, "mode": "transcribe", "language_code": code},
             )
     except httpx.HTTPError as exc:

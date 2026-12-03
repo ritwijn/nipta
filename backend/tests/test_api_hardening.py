@@ -94,7 +94,7 @@ def test_short_invoice_number_ignored(conn):
     out = agent.handle_message(conn, "OP", conn.batch_id, "why is the tamil tools bill on hold?")
     assert [c["invoice_id"] for c in out["tool_calls"]] == ["INV-B"]
     assert [c["tool"] for c in agent.handle_message(conn, "OP", conn.batch_id, "which bills are valid")
-            ["tool_calls"]] == ["rank_eligible_invoices"]
+            ["tool_calls"]] == ["list_bills"]
 
 
 @pytest.mark.parametrize("resp", [httpx.Response(200, text="<html>gateway</html>"),

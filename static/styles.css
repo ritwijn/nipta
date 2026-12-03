@@ -238,6 +238,8 @@ td.bad { color: var(--red-ink); font-weight: 700; }
 .pay-focus { padding: 20px 22px; border-radius: 20px; background: var(--sunk); box-shadow: var(--sh-sunk); }
 .pay-focus .payee { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
 .approval .amount { font-family: var(--label); font-size: 44px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; margin: 4px 0; }
+.deductions { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; margin: 8px 0 12px; font-weight: 600; }
+.deductions dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .warn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 .audit { margin-top: 14px; }
 .audit .kv { margin-top: 10px; }
@@ -252,10 +254,30 @@ td.bad { color: var(--red-ink); font-weight: 700; }
 .agent-form { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 16px; border-radius: 16px; background: var(--sunk); box-shadow: var(--sh-sunk); }
 .agent-form input { flex: 1 1 auto; min-width: 0; background: transparent; box-shadow: none; padding: 0; font-size: 15px; }
 .agent-form button { min-height: 40px; padding: 0 12px; }
-.agent-reply { white-space: pre-wrap; margin-top: 12px; font-weight: 500; }
-.agent-reply .heard { color: var(--muted); font-style: italic; margin-bottom: 6px; }
-button.mic.recording { background: linear-gradient(180deg, var(--red), var(--red-ink)); color: #fff; }
-.agent-reply .calls { margin-top: 8px; font-size: 12px; color: var(--muted); }
+.mic-main { width: 100%; min-height: 56px; font-size: 16px; }
+button.mic-main.recording, button.mic-main.recording:active { background: linear-gradient(180deg, var(--red), var(--red-ink)); color: #fff; box-shadow: 0 6px 0 #7c2616; }
+.voice-hint { margin: 14px 2px 0; font-weight: 600; }
+.agent-reply { margin: 12px 0; max-height: 420px; overflow-y: auto; font-weight: 500; }
+.agent-reply:empty { margin: 6px 0; }
+.turn { margin-bottom: 14px; }
+.said { margin-left: 28px; padding: 10px 12px; border-radius: 14px; background: var(--sunk); box-shadow: var(--sh-sunk); }
+.said-text { font-weight: 700; overflow-wrap: anywhere; }
+.answer { white-space: pre-wrap; margin-top: 8px; overflow-wrap: anywhere; }
+.agent-reply .calls { margin-top: 6px; font-size: 12px; color: var(--muted); white-space: normal; }
+.voice-dock {
+  position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 20; width: min(620px, calc(100vw - 32px));
+  padding: 18px 22px; border-radius: 22px; background: #F6EDD5; border: 2px solid var(--line); box-shadow: var(--sh-strong);
+}
+.voice-dock.recording { border-color: var(--red); }
+.dock-head { display: flex; justify-content: space-between; gap: 12px; font-weight: 700; color: var(--ink2); }
+.voice-dock.recording #dockStatus::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 8px; border-radius: 50%; background: var(--red); animation: pulse 1s infinite alternate; }
+@keyframes pulse { to { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .voice-dock.recording #dockStatus::before { animation: none; } }
+.meter { display: none; height: 8px; margin-top: 10px; border-radius: 4px; background: var(--sunk); box-shadow: var(--sh-sunk); overflow: hidden; }
+.voice-dock.recording .meter { display: block; }
+.meter i { display: block; height: 100%; width: 0; background: var(--green-ink); transition: width .08s linear; }
+.dock-text { margin: 12px 0 0; font-size: 19px; font-weight: 600; line-height: 1.4; white-space: pre-wrap; max-height: 32vh; overflow-y: auto; overflow-wrap: anywhere; }
+.dock-text:empty { display: none; }
 .plan-form { display: flex; gap: 8px; align-items: center; }
 .plan-form label { display: flex; align-items: center; gap: 6px; font-weight: 700; color: var(--muted); }
 .plan-form input { width: 110px; }
