@@ -533,6 +533,9 @@ def resolve_finding(finding_id: str, body: ResolveFindingRequest, operator: str 
         f = db.row(conn, "SELECT * FROM findings WHERE finding_id=?", (finding_id,))
         if f is None:
             raise NiptaError("NOT_FOUND", "Finding not found", 404)
+        if f["code"] in pipeline.NOT_RESOLVABLE_BY_REVIEW:
+            raise NiptaError("APPROVE_VENDOR_INSTEAD", "An unknown vendor can't be marked reviewed. Use "
+                             "\"Approve this vendor\" to add it with its bank account.", 409)
         if f["severity"] == "BLOCK":
             raise NiptaError("BLOCK_NOT_OVERRIDABLE", "BLOCK findings cannot be overridden in this version", 403)
         if f["status"] != "OPEN":

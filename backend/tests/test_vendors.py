@@ -129,3 +129,29 @@ def test_vendor_draft_requires_session(client, conn):
     iid = _shakti(conn)
     client.headers.pop("Authorization")
     assert client.get(f"/api/invoices/{iid}/vendor-draft").status_code == 401
+
+
+def test_unknown_vendor_cannot_be_marked_reviewed(client, conn):
+    iid = _shakti(conn)
+    fid = findings(conn, iid)["VENDOR_UNRESOLVED"]["finding_id"]
+    r = client.post(f"/api/findings/{fid}/resolve", json={"reason": "Resolved"})
+    assert r.status_code == 409 and r.json()["error"] == "APPROVE_VENDOR_INSTEAD"
+    assert decision(conn, iid) == "REVIEW"
+
+
+def test_legacy_marked_reviewed_unknown_vendor_is_reopened_and_never_eligible(client, conn):
+    from backend import pipeline
+    iid = _shakti(conn)
+    # Simulate a bill cleared the old way: the finding marked RESOLVED by an operator.
+    with db.immediate(conn):
+        conn.execute("UPDATE findings SET status='RESOLVED', resolved_by='OP', resolved_reason='Resolved' "
+                     "WHERE invoice_id=? AND code='VENDOR_UNRESOLVED'", (iid,))
+        assert pipeline.recompute_decision(conn, iid) == "REVIEW"   # guard: no vendor -> never ELIGIBLE
+    pipeline.run_checks(conn, iid)                                  # the finding is reopened
+    assert "VENDOR_UNRESOLVED" in findings(conn, iid) and decision(conn, iid) == "REVIEW"
+    r = client.post(f"/api/invoices/{iid}/proposal")
+    assert r.json()["error"] == "NOT_ELIGIBLE"
+    # The real fix: approve the vendor.
+    client.post("/api/vendors", json=_body(source_invoice_id=iid))
+    assert "VENDOR_UNRESOLVED" not in findings(conn, iid)
+    assert set(findings(conn, iid)) == {"VERIFICATION_MISSING"}

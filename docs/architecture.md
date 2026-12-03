@@ -473,5 +473,20 @@ Additional safety tests beyond the PRD list:
 ## 14. Runtime and deployment
 
 - `uvicorn backend.app:app --port 8000` serves both the API and the UI.
-- `.env` holds the flags and credentials; `.env.example` documents every variable.
+- **API keys for Sarvam and Cashfree live only in a local `.env` file at the repository root, loaded at startup; `.env` is listed in `.gitignore`, and the committed `.env.example` carries every variable name with empty values.** Keys are never placed in code, the UI, model prompts, logs or screenshots. Payouts and Secure ID use separate Cashfree credentials.
+
+| Variable | Used for | Where to get it |
+|---|---|---|
+| `SARVAM_API_KEY` | Chat, vision extraction, TTS (`api-subscription-key` header) | Sarvam dashboard |
+| `SARVAM_VISION_MODEL` | Image-capable model ID for extraction | Confirmed at the event |
+| `CASHFREE_ENV` | `sandbox` (default) or `production` | Fixed to `sandbox` for the buildathon |
+| `CASHFREE_PAYOUTS_ENABLED` | Turns on real Payouts V2 calls | Set `true` after the gate check |
+| `CASHFREE_PAYOUTS_CLIENT_ID`, `CASHFREE_PAYOUTS_CLIENT_SECRET` | Payouts V2 `x-client-id` / `x-client-secret` | Cashfree Merchant Dashboard, Payouts, Developers |
+| `CASHFREE_WEBHOOK_SECRET` | Webhook HMAC key; defaults to the Payouts client secret | Same as above (oldest active secret) |
+| `CASHFREE_SECURE_ID_ENABLED` | Turns on real BAV calls | Set `true` after the gate check |
+| `CASHFREE_SECURE_ID_CLIENT_ID`, `CASHFREE_SECURE_ID_CLIENT_SECRET` | Secure ID BAV credentials | Cashfree Merchant Dashboard, Secure ID, Developers |
+| `CASHFREE_2FA_PUBLIC_KEY_PATH` | Path to the 2FA public key PEM for `x-cf-signature` when the IP is not whitelisted | Cashfree dashboard 2FA settings |
+| `NIPTA_OPERATOR_PIN`, `NIPTA_SESSION_SECRET` | Owner login and session signing | Chosen locally |
+
+With any provider key missing or its `*_ENABLED` flag off, Nipta starts normally, reports that provider as unavailable on `/api/health`, and uses the labeled fallback (fixture extraction, seeded mock verification or `SIMULATED` payout).
 - For webhooks at the venue, a tunnel (for example `cloudflared tunnel --url http://localhost:8000`) exposes `/api/webhooks/cashfree`. Without one, status polling is the source of truth.

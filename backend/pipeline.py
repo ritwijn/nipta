@@ -292,9 +292,16 @@ def compute_findings(conn: sqlite3.Connection, invoice: dict) -> list[Finding]:
     return all_findings
 
 
+# Findings that "Mark reviewed" can never clear: the only valid fix is a different action (approving the vendor).
+NOT_RESOLVABLE_BY_REVIEW = ("VENDOR_UNRESOLVED",)
+
+
 def recompute_decision(conn: sqlite3.Connection, invoice_id: str) -> str:
     open_findings = db.rows(conn, "SELECT severity, status FROM findings WHERE invoice_id=?", (invoice_id,))
     d = decision.decide(open_findings)
+    inv = db.row(conn, "SELECT vendor_id FROM invoices WHERE invoice_id=?", (invoice_id,))
+    if d == "ELIGIBLE" and inv and inv["vendor_id"] is None:
+        d = "REVIEW"  # defence in depth: a bill with no approved vendor (no saved bank account) is never payable
     conn.execute("UPDATE invoices SET decision=? WHERE invoice_id=?", (d, invoice_id))
     return d
 
@@ -319,7 +326,8 @@ def run_checks(conn: sqlite3.Connection, invoice_id: str) -> str:
         resolved = {(r["code"], r["matched_invoice_id"]) for r in conn.execute(
             "SELECT code, matched_invoice_id FROM findings WHERE invoice_id=? AND status='RESOLVED'", (invoice_id,))}
         for f in new:
-            if f.severity == "REVIEW" and (f.code, f.matched_invoice_id) in resolved:
+            if f.severity == "REVIEW" and f.code not in NOT_RESOLVABLE_BY_REVIEW \
+                    and (f.code, f.matched_invoice_id) in resolved:
                 continue  # an operator already resolved this exact finding
             conn.execute(
                 "INSERT INTO findings(finding_id, invoice_id, code, severity, evidence_json, matched_invoice_id,"

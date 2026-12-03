@@ -399,6 +399,7 @@ async function showInvoice(id) {
         <strong class="mono">${esc(f.code)}</strong>${f.matched_invoice_id ? ` → <span class="mono">${esc(f.matched_invoice_id)}</span>` : ""}</span>
         ${f.status === "RESOLVED"
           ? `<span class="small muted">Resolved by ${esc(f.resolved_by)}: ${esc(f.resolved_reason)}</span>`
+          : f.code === "VENDOR_UNRESOLVED" ? `<span class="small muted">Approve the vendor to clear this</span>`
           : f.severity === "REVIEW" ? `<button class="secondary small" data-resolve="${esc(f.finding_id)}" data-auth>Mark reviewed</button>` : `<span class="small muted">No override</span>`}
       </div>
       <p>${esc(f.explanation)}</p>
